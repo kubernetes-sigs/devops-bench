@@ -39,7 +39,8 @@ scripts/cleanup/destroy-leaked-stack.sh --run-id <id> --stack prebuilt/<task> --
 
 The script points tofu at the run's own `TF_DATA_DIR` / `CLOUDSDK_CONFIG` /
 `KUBECONFIG`, drops in-cluster resources (helm releases, `kubernetes_*`) from
-state so a dead API server cannot stall the destroy, and then destroys the
+state so a dead API server cannot stall the destroy (vcluster's host-side
+resources are kept and destroyed, since the host survives), and then destroys the
 cloud resources underneath. It derives `infra_provider` and `cluster_name`
 from the state, and refuses rather than half-destroying if some other required
 variable cannot be resolved.
@@ -72,10 +73,8 @@ PROJECT="my-sandbox-project"        # verify: gcloud config get-value project
 CLUSTER=""                          # set in the step below
 
 # This lists CANDIDATE clusters across all runs — it is not yet scoped to one.
-# RunEnv builds the token as ("c" + blake2s(run_id)) truncated to 8 characters
-# TOTAL, so it is a literal 'c' followed by SEVEN hex digits — not eight.
-# ``{8}`` here matches nothing this harness has ever created; keep it at {7}.
-# (devops_bench/core/run_env.py, _CLUSTER_TOKEN_LEN.)
+# The run token is a literal 'c' plus 7 hex digits, 8 characters in total
+# (_CLUSTER_TOKEN_LEN in devops_bench/core/run_env.py).
 # Pick the aborted run's cluster from the output; run-scoped filtering begins
 # once CLUSTER is set below, and each later filter is anchored to that exact
 # name so a resource that merely contains the token (shared-$CLUSTER-net)

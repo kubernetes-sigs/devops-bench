@@ -55,6 +55,8 @@
 #
 # Env overrides:
 #   BENCH_RUN_STATE_ROOT  run-state root (default: ${TMPDIR:-/tmp}/devops-bench-runs)
+#   BENCH_TF_ROOT         stack root when the run has no private tf/ copy
+#                         (default: the checkout's tf/)
 set -euo pipefail
 
 STATE_ROOT="${BENCH_RUN_STATE_ROOT:-${TMPDIR:-/tmp}/devops-bench-runs}"
@@ -83,7 +85,11 @@ usage() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --run-id)  [ $# -ge 2 ] || die "--run-id needs a value";  RUN_DIR="${STATE_ROOT}/$2"; shift 2 ;;
+    --run-id)
+      [ $# -ge 2 ] || die "--run-id needs a value"
+      # A run id is one directory name under the run-state root, never a path.
+      case "$2" in */*|*..*) die "--run-id must be a bare run id, not a path: $2" ;; esac
+      RUN_DIR="${STATE_ROOT}/$2"; shift 2 ;;
     --run-dir) [ $# -ge 2 ] || die "--run-dir needs a value"; RUN_DIR="${2%/}";           shift 2 ;;
     --stack)   [ $# -ge 2 ] || die "--stack needs a value";   STACK="$2";                 shift 2 ;;
     --var)     [ $# -ge 2 ] || die "--var needs a value";     EXTRA_VARS+=("$2");         shift 2 ;;
@@ -125,8 +131,16 @@ export KUBECONFIG="${RUN_DIR}/kubeconfig"
 # The stack tofu must run in is the run's private copy of the tf tree, not the
 # checkout's: a parallel run copies all of tf/ into <run>/tf and applies from
 # there, so module paths and any generated files resolve against that copy.
+# Without one, resolve the stack root the way TFDeployer does: BENCH_TF_ROOT,
+# else the checkout's tf/.
 RUN_TF_ROOT="${RUN_DIR}/tf"
-[ -d "${RUN_TF_ROOT}" ] || RUN_TF_ROOT="$(cd "$(dirname "$0")/../../tf" && pwd)"
+if [ ! -d "${RUN_TF_ROOT}" ]; then
+  if [ -n "${BENCH_TF_ROOT:-}" ]; then
+    RUN_TF_ROOT="${BENCH_TF_ROOT}"
+  else
+    RUN_TF_ROOT="$(cd "$(dirname "$0")/../../tf" && pwd)"
+  fi
+fi
 
 if [ -z "${STACK}" ]; then
   echo "ERROR: --stack is required. Candidates in ${RUN_TF_ROOT}:" >&2
@@ -149,17 +163,41 @@ note "mode:       $([ "${APPLY}" = true ] && echo 'APPLY (destructive)' || echo 
 
 cd "${STACK_DIR}"
 
-# Re-init in the run's TF_DATA_DIR: the plugin cache and module links the
-# original apply wrote may be gone, and every later command needs them.
-note "tofu init"
-tofu init -input=false >/dev/null
-
 # --- derive the destroy inputs from state -----------------------------------
 # destroy still evaluates the configuration, so every variable without a
 # default must be supplied. Read what we can out of the state rather than
 # making the operator retype values the failed run already chose.
 
-ADDRS="$(tofu state list -state="${STATE_FILE}" || true)"
+# Read straight from the state JSON rather than `tofu state list`, which needs
+# an initialized working dir: a dry run must not download providers or write a
+# lock file.
+ADDRS="$(python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as fh:
+        state = json.load(fh)
+except (OSError, ValueError):
+    sys.exit(0)
+for res in state.get("resources") or []:
+    base = ".".join(
+        part
+        for part in (
+            res.get("module"),
+            "data" if res.get("mode") == "data" else None,
+            res.get("type"),
+            res.get("name"),
+        )
+        if part
+    )
+    for inst in res.get("instances") or [{}]:
+        key = inst.get("index_key")
+        if key is None:
+            print(base)
+        elif isinstance(key, int):
+            print(f"{base}[{key}]")
+        else:
+            print(f"{base}[{json.dumps(key)}]")
+' "${STATE_FILE}")"
 [ -n "${ADDRS}" ] || die "state at ${STATE_FILE} lists no resources; nothing to destroy"
 
 # Which cluster module is instantiated tells us the provider the run used;
@@ -228,7 +266,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob("*.tf")):
             elif text[i] == "}":
                 depth -= 1
             i += 1
-        if "default" not in text[match.end():i] and name not in supplied:
+        has_default = re.search(r"^\s*default\s*=", text[match.end():i], re.M)
+        if not has_default and name not in supplied:
             missing.append(name)
 print(" ".join(missing))
 ' "${STACK_DIR}" ${SUPPLIED+"${SUPPLIED[@]}"})"
@@ -242,7 +281,13 @@ fi
 # Anything living INSIDE the cluster is already gone with it; leaving it in
 # state makes destroy hang on an unreachable API server instead of removing
 # the cloud resources that actually still exist and still cost money.
-IN_CLUSTER="$(printf '%s\n' "${ADDRS}" | grep -E '(^|\.)(helm_release|kubernetes_[a-z_]+|kubectl_[a-z_]+)\.' || true)"
+#
+# module.cluster.* is excluded: the only in-cluster resources there are
+# vcluster's, which live on the HOST cluster. That cluster survives, so they
+# must be destroyed, not forgotten.
+IN_CLUSTER="$(printf '%s\n' "${ADDRS}" \
+  | grep -E '(^|\.)(helm_release|kubernetes_[a-z0-9_]+|kubectl_[a-z0-9_]+)\.' \
+  | grep -v '^module\.cluster\.' || true)"
 
 if [ -n "${IN_CLUSTER}" ]; then
   note "in-cluster resources to drop from state (not deleted -- the cluster is going away):"
@@ -251,19 +296,27 @@ else
   note "no in-cluster resources in state"
 fi
 
-DESTROY_CMD=(tofu destroy -auto-approve -input=false -state="${STATE_FILE}" "${VAR_FLAGS[@]}")
+DESTROY_CMD=(tofu destroy -auto-approve -input=false -state="${STATE_FILE}" ${VAR_FLAGS+"${VAR_FLAGS[@]}"})
 
 if [ "${APPLY}" != true ]; then
   echo
   note "DRY RUN -- nothing was changed. With --yes this would run, in order:"
   printf '%s\n' "${IN_CLUSTER}" | while IFS= read -r addr; do
-    [ -n "${addr}" ] && echo "    tofu state rm -state=${STATE_FILE} '${addr}'"
+    # `[ ] && echo` would end the loop non-zero on an empty list, which
+    # pipefail + set -e turn into a silent exit before the destroy line.
+    [ -n "${addr}" ] || continue
+    echo "    tofu state rm -state=${STATE_FILE} '${addr}'"
   done
   echo "    ${DESTROY_CMD[*]}"
   echo
   echo "Review the list above, then re-run with --yes." >&2
   exit 0
 fi
+
+# Re-init in the run's TF_DATA_DIR: the plugin cache and module links the
+# original apply wrote may be gone, and state rm and destroy both need them.
+note "tofu init"
+tofu init -input=false >/dev/null
 
 if [ -n "${IN_CLUSTER}" ]; then
   # One address per invocation: a single rm of several addresses aborts the
