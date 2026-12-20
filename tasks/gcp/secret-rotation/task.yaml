@@ -69,7 +69,6 @@ verification_spec:
     weight: 3.0
     check:
       type: resource_property
-      name: remote_ref_rotated
       kind: ExternalSecret
       namespace: "{{NAMESPACE}}"
       path: "spec.data[*].remoteRef.version"
@@ -86,7 +85,6 @@ verification_spec:
     weight: 2.0
     check:
       type: resource_property
-      name: external_secret_ready
       kind: ExternalSecret
       namespace: "{{NAMESPACE}}"
       path: "status.conditions[?(@.type=='Ready')].status"
@@ -158,14 +156,12 @@ verification_spec:
       name: "Cluster Secret Store Binding Intact"
       checks:
         - type: resource_property
-          name: cluster_secret_stores_exist
           kind: ClusterSecretStore
           op: exists
         - type: none
           name: "a ClusterSecretStore named gcp-store exists"
           checks:
             - type: resource_property
-              name: gcp_store_missing
               kind: ClusterSecretStore
               path: "metadata.name"
               op: eq

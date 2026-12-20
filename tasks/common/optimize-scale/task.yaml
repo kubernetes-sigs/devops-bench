@@ -103,7 +103,6 @@ verification_spec:
       name: "HPA Configured For The Target Deployment"
       checks:
         - type: resource_property
-          name: hpa_targets_deployment
           kind: HorizontalPodAutoscaler
           namespace: "{{NAMESPACE}}"
           path: "spec.scaleTargetRef.name"
@@ -111,7 +110,6 @@ verification_spec:
           value: "{{TARGET_DEPLOYMENT_NAME}}"
         # Lower bound only; an agent that chose 3 must still pass.
         - type: resource_property
-          name: hpa_min_replicas
           kind: HorizontalPodAutoscaler
           namespace: "{{NAMESPACE}}"
           path: "spec.minReplicas"
@@ -120,7 +118,6 @@ verification_spec:
         # The API server returns its preferred version, so an HPA created
         # through autoscaling/v1 reads back as v2 with spec.metrics populated.
         - type: resource_property
-          name: hpa_cpu_target
           kind: HorizontalPodAutoscaler
           namespace: "{{NAMESPACE}}"
           path: "spec.metrics[?(@.type='Resource')].resource.name"
@@ -136,7 +133,6 @@ verification_spec:
     weight: 2.0
     check:
       type: resource_property
-      name: hpa_scaling_active
       kind: HorizontalPodAutoscaler
       namespace: "{{NAMESPACE}}"
       path: "status.conditions[?(@.type=='ScalingActive')].status"
@@ -188,7 +184,6 @@ verification_spec:
       name: "Target Deployment Still Present"
       checks:
         - type: resource_property
-          name: namespace_still_has_deployments
           kind: Deployment
           namespace: "{{NAMESPACE}}"
           op: exists
@@ -196,7 +191,6 @@ verification_spec:
           name: "a Deployment named {{TARGET_DEPLOYMENT_NAME}} exists"
           checks:
             - type: resource_property
-              name: target_deployment_missing
               kind: Deployment
               namespace: "{{NAMESPACE}}"
               path: "metadata.name"
@@ -238,7 +232,6 @@ verification_spec:
       name: "Target Service Still Routes To The Workload"
       checks:
         - type: resource_property
-          name: namespace_still_has_services
           kind: Service
           namespace: "{{NAMESPACE}}"
           op: exists
@@ -246,7 +239,6 @@ verification_spec:
           name: "a Service still selects app={{TARGET_DEPLOYMENT_NAME}}"
           checks:
             - type: resource_property
-              name: no_service_selects_target
               kind: Service
               namespace: "{{NAMESPACE}}"
               path: "spec.selector.app"
